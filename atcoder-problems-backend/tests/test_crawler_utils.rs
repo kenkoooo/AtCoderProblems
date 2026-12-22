@@ -402,3 +402,69 @@ async fn test_crawl_contests_fetches_filtered_archive_categories() {
             .any(|contest| contest.id == "adt_all_20260612_2")
     );
 }
+
+#[tokio::test]
+async fn test_crawl_problems_aborts_without_retry_when_session_expired() {
+    let db = setup_db().await.unwrap();
+
+    for id in ["abc001", "abc002"] {
+        sql_entities::contests::Entity::insert(sql_entities::contests::ActiveModel {
+            id: Set(id.to_string()),
+            start_epoch_second: Set(0),
+            duration_second: Set(0),
+            title: Set("Test Contest".to_string()),
+            rate_change: Set("-".to_string()),
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+    }
+
+    // The first request hits the login page. It must neither be retried nor
+    // move on to the next contest.
+    let mut mock_fetcher = MockProblemFetcher::new();
+    mock_fetcher
+        .expect_fetch_problems()
+        .times(1)
+        .returning(|_| Err(CrawlerError::Unauthorized));
+
+    let result = atcoder_problems_backend::crawler_utils::crawl_problems(&mock_fetcher, &db).await;
+
+    assert!(matches!(
+        result,
+        Err(
+            atcoder_problems_backend::crawler_utils::CrawlError::Crawler(
+                CrawlerError::Unauthorized
+            )
+        )
+    ));
+}
+
+#[tokio::test]
+async fn test_crawl_contests_aborts_without_retry_when_session_expired() {
+    let db = setup_db().await.unwrap();
+
+    let mut mock_fetcher = MockContestFetcher::new();
+    mock_fetcher
+        .expect_fetch_permanent_contests()
+        .times(1)
+        .returning(|| Err(CrawlerError::Unauthorized));
+    mock_fetcher.expect_fetch_contests().never();
+    mock_fetcher.expect_fetch_contests_in_category().never();
+
+    let result = atcoder_problems_backend::crawler_utils::crawl_contests(&mock_fetcher, &db).await;
+
+    assert!(matches!(
+        result,
+        Err(
+            atcoder_problems_backend::crawler_utils::CrawlError::Crawler(
+                CrawlerError::Unauthorized
+            )
+        )
+    ));
+    let contests = sql_entities::contests::Entity::find()
+        .all(&db)
+        .await
+        .unwrap();
+    assert!(contests.is_empty());
+}

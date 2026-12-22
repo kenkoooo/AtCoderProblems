@@ -18,6 +18,12 @@ pub enum CrawlerError {
     #[error("Resource not found (404)")]
     NotFound,
 
+    /// AtCoder redirected the request to the login page, which means the
+    /// session cookie (REVEL_SESSION) is missing or expired. Retrying will not
+    /// help, so callers should abort instead of retrying.
+    #[error("Redirected to the login page; REVEL_SESSION is missing or expired")]
+    Unauthorized,
+
     #[error("Invalid header value: {0}")]
     InvalidHeaderValue(#[from] reqwest::header::InvalidHeaderValue),
 

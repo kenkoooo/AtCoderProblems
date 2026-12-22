@@ -39,7 +39,7 @@ async fn main() -> Result<()> {
                 contest_id,
                 page
             );
-            let submissions = crawler_utils::fetch_submissions(&crawler, &contest_id, page).await;
+            let submissions = crawler_utils::fetch_submissions(&crawler, &contest_id, page).await?;
             if submissions.is_empty() {
                 tracing::info!("No more submissions for contest {}", contest_id);
                 break;

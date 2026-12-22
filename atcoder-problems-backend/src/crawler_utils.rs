@@ -7,6 +7,15 @@ use sea_orm::{
     ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, Set, sea_query::OnConflict,
 };
 
+/// Errors from crawl functions that talk to both AtCoder and the database.
+#[derive(Debug, thiserror::Error)]
+pub enum CrawlError {
+    #[error(transparent)]
+    Db(#[from] DbErr),
+    #[error(transparent)]
+    Crawler(#[from] CrawlerError),
+}
+
 const ATCODER_WEEKDAY_CONTEST_CATEGORY: u32 = 20;
 const ATCODER_DAILY_TRAINING_CATEGORY: u32 = 60;
 
@@ -22,7 +31,7 @@ pub async fn fetch_submissions(
     crawler: &CrawlerClient,
     contest_id: &str,
     page: i32,
-) -> Vec<Submission> {
+) -> Result<Vec<Submission>, CrawlerError> {
     const MAX_RETRIES: u32 = 10;
     let mut retry_count = 0;
     let mut retry_delay = 2000;
@@ -30,7 +39,7 @@ pub async fn fetch_submissions(
     while retry_count < MAX_RETRIES {
         match crawler.fetch_submissions(contest_id, page).await {
             Ok(submissions) => {
-                return submissions;
+                return Ok(submissions);
             }
             Err(CrawlerError::NotFound) => {
                 tracing::warn!(
@@ -38,8 +47,9 @@ pub async fn fetch_submissions(
                     contest_id,
                     page
                 );
-                return vec![];
+                return Ok(vec![]);
             }
+            Err(CrawlerError::Unauthorized) => return Err(CrawlerError::Unauthorized),
             Err(e) => {
                 retry_count += 1;
                 tracing::warn!(
@@ -55,7 +65,7 @@ pub async fn fetch_submissions(
     }
 
     tracing::error!("Failed to fetch submissions after {} retries", MAX_RETRIES);
-    vec![]
+    Ok(vec![])
 }
 
 pub async fn upsert_submissions(
@@ -143,7 +153,7 @@ pub async fn upsert_submissions(
 pub async fn crawl_problems(
     fetcher: &dyn ProblemFetcher,
     db: &DatabaseConnection,
-) -> Result<usize, DbErr> {
+) -> Result<usize, CrawlError> {
     // Build a map of contest_id -> problem_ids from contest_problem table
     let contest_problems: HashMap<String, Vec<String>> =
         sql_entities::contest_problem::Entity::find()
@@ -175,7 +185,7 @@ pub async fn crawl_problems(
     for contest_id in contests_without_problems {
         tracing::info!("Fetching problems for contest {}", contest_id);
 
-        let problems = fetch_problems_with_retry(fetcher, &contest_id).await;
+        let problems = fetch_problems_with_retry(fetcher, &contest_id).await?;
 
         if problems.is_empty() {
             tracing::warn!("No problems found for contest {}", contest_id);
@@ -204,7 +214,10 @@ pub async fn crawl_problems(
     Ok(total_inserted)
 }
 
-async fn fetch_problems_with_retry(fetcher: &dyn ProblemFetcher, contest_id: &str) -> Vec<Problem> {
+async fn fetch_problems_with_retry(
+    fetcher: &dyn ProblemFetcher,
+    contest_id: &str,
+) -> Result<Vec<Problem>, CrawlerError> {
     const MAX_RETRIES: u32 = 10;
     let mut retry_count = 0;
     let mut retry_delay = 2000;
@@ -212,15 +225,16 @@ async fn fetch_problems_with_retry(fetcher: &dyn ProblemFetcher, contest_id: &st
     while retry_count < MAX_RETRIES {
         match fetcher.fetch_problems(contest_id).await {
             Ok(problems) => {
-                return problems;
+                return Ok(problems);
             }
             Err(CrawlerError::NotFound) => {
                 tracing::warn!(
                     "Tasks page not found for contest {} (404), skipping",
                     contest_id
                 );
-                return vec![];
+                return Ok(vec![]);
             }
+            Err(CrawlerError::Unauthorized) => return Err(CrawlerError::Unauthorized),
             Err(e) => {
                 retry_count += 1;
                 tracing::warn!(
@@ -236,7 +250,7 @@ async fn fetch_problems_with_retry(fetcher: &dyn ProblemFetcher, contest_id: &st
     }
 
     tracing::error!("Failed to fetch problems after {} retries", MAX_RETRIES);
-    vec![]
+    Ok(vec![])
 }
 
 async fn upsert_problems(
@@ -308,12 +322,12 @@ async fn upsert_problems(
 pub async fn crawl_contests(
     fetcher: &dyn ContestFetcher,
     db: &DatabaseConnection,
-) -> Result<usize, DbErr> {
+) -> Result<usize, CrawlError> {
     let mut all_contests: Vec<Contest> = Vec::new();
 
     // Fetch permanent contests
     tracing::info!("Fetching permanent contests...");
-    let permanent_contests = fetch_permanent_contests_with_retry(fetcher).await;
+    let permanent_contests = fetch_permanent_contests_with_retry(fetcher).await?;
     tracing::info!("Fetched {} permanent contests", permanent_contests.len());
     all_contests.extend(permanent_contests);
 
@@ -322,7 +336,7 @@ pub async fn crawl_contests(
     let mut page = 1;
     loop {
         tracing::info!("Fetching contests from archive page {}...", page);
-        let contests = fetch_contests_with_retry(fetcher, page).await;
+        let contests = fetch_contests_with_retry(fetcher, page).await?;
 
         if contests.is_empty() {
             tracing::info!("No more contests found on page {}", page);
@@ -344,7 +358,7 @@ pub async fn crawl_contests(
         let mut page = 1;
         loop {
             tracing::info!("Fetching {} from archive page {}...", label, page);
-            let contests = fetch_contests_in_category_with_retry(fetcher, page, category).await;
+            let contests = fetch_contests_in_category_with_retry(fetcher, page, category).await?;
 
             if contests.is_empty() {
                 tracing::info!("No more {} found on page {}", label, page);
@@ -368,7 +382,9 @@ pub async fn crawl_contests(
     Ok(inserted)
 }
 
-async fn fetch_permanent_contests_with_retry(fetcher: &dyn ContestFetcher) -> Vec<Contest> {
+async fn fetch_permanent_contests_with_retry(
+    fetcher: &dyn ContestFetcher,
+) -> Result<Vec<Contest>, CrawlerError> {
     const MAX_RETRIES: u32 = 10;
     let mut retry_count = 0;
     let mut retry_delay = 2000;
@@ -376,8 +392,9 @@ async fn fetch_permanent_contests_with_retry(fetcher: &dyn ContestFetcher) -> Ve
     while retry_count < MAX_RETRIES {
         match fetcher.fetch_permanent_contests().await {
             Ok(contests) => {
-                return contests;
+                return Ok(contests);
             }
+            Err(CrawlerError::Unauthorized) => return Err(CrawlerError::Unauthorized),
             Err(e) => {
                 retry_count += 1;
                 tracing::warn!(
@@ -396,10 +413,13 @@ async fn fetch_permanent_contests_with_retry(fetcher: &dyn ContestFetcher) -> Ve
         "Failed to fetch permanent contests after {} retries",
         MAX_RETRIES
     );
-    vec![]
+    Ok(vec![])
 }
 
-async fn fetch_contests_with_retry(fetcher: &dyn ContestFetcher, page: u32) -> Vec<Contest> {
+async fn fetch_contests_with_retry(
+    fetcher: &dyn ContestFetcher,
+    page: u32,
+) -> Result<Vec<Contest>, CrawlerError> {
     const MAX_RETRIES: u32 = 10;
     let mut retry_count = 0;
     let mut retry_delay = 2000;
@@ -407,8 +427,9 @@ async fn fetch_contests_with_retry(fetcher: &dyn ContestFetcher, page: u32) -> V
     while retry_count < MAX_RETRIES {
         match fetcher.fetch_contests(page).await {
             Ok(contests) => {
-                return contests;
+                return Ok(contests);
             }
+            Err(CrawlerError::Unauthorized) => return Err(CrawlerError::Unauthorized),
             Err(e) => {
                 retry_count += 1;
                 tracing::warn!(
@@ -429,14 +450,14 @@ async fn fetch_contests_with_retry(fetcher: &dyn ContestFetcher, page: u32) -> V
         page,
         MAX_RETRIES
     );
-    vec![]
+    Ok(vec![])
 }
 
 async fn fetch_contests_in_category_with_retry(
     fetcher: &dyn ContestFetcher,
     page: u32,
     category: u32,
-) -> Vec<Contest> {
+) -> Result<Vec<Contest>, CrawlerError> {
     const MAX_RETRIES: u32 = 10;
     let mut retry_count = 0;
     let mut retry_delay = 2000;
@@ -444,8 +465,9 @@ async fn fetch_contests_in_category_with_retry(
     while retry_count < MAX_RETRIES {
         match fetcher.fetch_contests_in_category(page, category).await {
             Ok(contests) => {
-                return contests;
+                return Ok(contests);
             }
+            Err(CrawlerError::Unauthorized) => return Err(CrawlerError::Unauthorized),
             Err(e) => {
                 retry_count += 1;
                 tracing::warn!(
@@ -468,7 +490,7 @@ async fn fetch_contests_in_category_with_retry(
         page,
         MAX_RETRIES
     );
-    vec![]
+    Ok(vec![])
 }
 
 async fn upsert_contests(db: &DatabaseConnection, contests: Vec<Contest>) -> Result<usize, DbErr> {

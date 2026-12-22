@@ -15,6 +15,11 @@ pub enum S3Error {
         #[from] aws_sdk_s3::error::SdkError<aws_sdk_s3::operation::put_object::PutObjectError>,
     ),
 
+    #[error("AWS SDK head object error: {0}")]
+    HeadObject(
+        #[from] aws_sdk_s3::error::SdkError<aws_sdk_s3::operation::head_object::HeadObjectError>,
+    ),
+
     #[error("Body collect error: {0}")]
     BodyCollect(#[from] aws_sdk_s3::primitives::ByteStreamError),
 }
@@ -85,6 +90,28 @@ impl S3Client {
             Ok(true)
         } else {
             Ok(false)
+        }
+    }
+
+    /// Returns whether the object exists, without downloading its body.
+    pub async fn exists(&self, key: &str) -> Result<bool> {
+        match self
+            .client
+            .head_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(err) => {
+                if let aws_sdk_s3::error::SdkError::ServiceError(service_err) = &err
+                    && service_err.err().is_not_found()
+                {
+                    return Ok(false);
+                }
+                Err(S3Error::HeadObject(err))
+            }
         }
     }
 
@@ -171,6 +198,9 @@ mod tests {
             .unwrap();
 
         // Assert
+        assert!(client.exists(test_key).await.unwrap());
+        assert!(!client.exists("missing.txt").await.unwrap());
+
         let result = client.get_object(test_key).await.unwrap();
         assert!(result.is_some());
 
