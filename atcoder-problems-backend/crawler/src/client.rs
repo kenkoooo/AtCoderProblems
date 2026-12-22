@@ -33,6 +33,10 @@ pub trait ContestFetcher: Send + Sync {
     async fn fetch_permanent_contests(&self) -> Result<Vec<Contest>, CrawlerError>;
 }
 
+/// Timeout for a whole request, including reading the body. Without it a
+/// stalled connection would block the crawler forever.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub struct CrawlerClient {
     client: Client,
 }
@@ -47,6 +51,7 @@ impl CrawlerClient {
         Ok(Self {
             client: Client::builder()
                 .gzip(true)
+                .timeout(REQUEST_TIMEOUT)
                 .default_headers(headers)
                 .build()?,
         })
