@@ -20,6 +20,11 @@ const TIME_BUDGET: Duration = Duration::from_secs(3 * 60);
 const MAX_ATTEMPTS: u32 = 3;
 const INITIAL_RETRY_DELAY: Duration = Duration::from_secs(2);
 
+/// Pause after every standings request to AtCoder. Most contests checked are
+/// not fixed yet, and requesting them back to back got about 1 in 7 requests
+/// rate-limited (429).
+const REQUEST_INTERVAL: Duration = Duration::from_millis(500);
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -63,7 +68,9 @@ async fn run(checked: &mut usize) -> Result<()> {
             tracing::info!("Standings for contest {} already exists", contest.id);
             continue;
         }
-        let standings = match fetch_standings_with_retry(&crawler, &contest.id).await? {
+        let fetched = fetch_standings_with_retry(&crawler, &contest.id).await?;
+        tokio::time::sleep(REQUEST_INTERVAL).await;
+        let standings = match fetched {
             Some(standings) => standings,
             None => {
                 continue;
@@ -78,9 +85,6 @@ async fn run(checked: &mut usize) -> Result<()> {
 
         let json = serde_json::to_vec(&standings)?;
         s3.put_object(&key, json).await?;
-
-        // Rate limiting
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
     Ok(())
 }
