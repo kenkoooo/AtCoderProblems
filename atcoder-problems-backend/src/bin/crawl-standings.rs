@@ -25,6 +25,12 @@ const INITIAL_RETRY_DELAY: Duration = Duration::from_secs(2);
 /// rate-limited (429).
 const REQUEST_INTERVAL: Duration = Duration::from_millis(500);
 
+/// Only contests that ended within this period are checked. Standings of
+/// rated contests become fixed within days of the end, while some contests
+/// (e.g. AtCoder Daily Training since 2023-11) never become fixed and would
+/// otherwise be requested every hour forever.
+const LOOKBACK: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -36,7 +42,7 @@ async fn main() -> Result<()> {
     let result = tokio::time::timeout(TIME_BUDGET, run(&mut checked)).await;
     match result {
         Ok(result) => {
-            tracing::info!("Checked all {} ended contests", checked);
+            tracing::info!("Checked all {} recently ended contests", checked);
             result
         }
         Err(_) => {
@@ -56,9 +62,11 @@ async fn run(checked: &mut usize) -> Result<()> {
     let s3 = setup_s3().await?;
 
     let now = chrono::Utc::now().timestamp();
-    let contests =
-        ended_contests_newest_first(sql_entities::contests::Entity::find().all(&db).await?, now);
-    tracing::info!("Found {} ended contests", contests.len());
+    let contests = recently_ended_contests_newest_first(
+        sql_entities::contests::Entity::find().all(&db).await?,
+        now,
+    );
+    tracing::info!("Found {} recently ended contests", contests.len());
 
     for contest in contests {
         *checked += 1;
@@ -89,13 +97,15 @@ async fn run(checked: &mut usize) -> Result<()> {
     Ok(())
 }
 
-/// Returns the contests that have ended, most recently ended first.
+/// Returns the contests that ended within [`LOOKBACK`], most recently ended
+/// first.
 ///
 /// Standings can only become fixed after a contest ends, and recently ended
 /// contests are the ones whose standings may have just become fixed. Checking
 /// them first spends the time budget where it matters.
-fn ended_contests_newest_first(mut contests: Vec<Contest>, now: i64) -> Vec<Contest> {
-    contests.retain(|contest| end_epoch_second(contest) <= now);
+fn recently_ended_contests_newest_first(mut contests: Vec<Contest>, now: i64) -> Vec<Contest> {
+    let oldest_end = now.saturating_sub(LOOKBACK.as_secs() as i64);
+    contests.retain(|contest| (oldest_end..=now).contains(&end_epoch_second(contest)));
     contests.sort_by_key(|contest| std::cmp::Reverse(end_epoch_second(contest)));
     contests
 }
@@ -185,29 +195,40 @@ mod tests {
         }
     }
 
+    const DAY: i64 = 24 * 60 * 60;
+
     #[test]
-    fn checks_ended_contests_newest_first() {
-        let now = 10_000;
+    fn checks_recently_ended_contests_newest_first() {
+        let now = 100 * DAY;
         let contests = vec![
-            contest("old", 1_000, 100),
-            contest("running", 9_000, 2_000),
-            contest("recent", 8_000, 1_000),
-            contest("upcoming", 20_000, 100),
-            contest("middle", 5_000, 100),
-            contest("just_ended", 9_900, 100),
+            contest("ended_29_days_ago", now - 29 * DAY - 100, 100),
+            contest("running", now - 100, 200),
+            contest("ended_1_day_ago", now - DAY - 100, 100),
+            contest("upcoming", now + DAY, 100),
+            contest("ended_31_days_ago", now - 31 * DAY - 100, 100),
+            contest("ended_10_days_ago", now - 10 * DAY - 100, 100),
+            contest("just_ended", now - 100, 100),
         ];
 
-        let ids: Vec<_> = ended_contests_newest_first(contests, now)
+        let ids: Vec<_> = recently_ended_contests_newest_first(contests, now)
             .into_iter()
             .map(|contest| contest.id)
             .collect();
 
-        assert_eq!(ids, ["just_ended", "recent", "middle", "old"]);
+        assert_eq!(
+            ids,
+            [
+                "just_ended",
+                "ended_1_day_ago",
+                "ended_10_days_ago",
+                "ended_29_days_ago"
+            ]
+        );
     }
 
     #[test]
     fn end_time_does_not_overflow() {
         let contests = vec![contest("permanent", i64::MAX - 1, 100)];
-        assert!(ended_contests_newest_first(contests, 10_000).is_empty());
+        assert!(recently_ended_contests_newest_first(contests, 100 * DAY).is_empty());
     }
 }
