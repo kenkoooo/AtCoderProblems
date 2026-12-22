@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crawler::CrawlerClient;
+use crawler::{CrawlerClient, CrawlerError};
 use s3::S3Client;
 use sea_orm::{Database, DatabaseConnection, EntityTrait};
 use serde_json::Value;
@@ -28,7 +28,7 @@ async fn main() -> Result<()> {
             tracing::info!("Standings for contest {} already exists", contest.id);
             continue;
         }
-        let standings = match fetch_standings_with_retry(&crawler, &contest.id).await {
+        let standings = match fetch_standings_with_retry(&crawler, &contest.id).await? {
             Some(standings) => standings,
             None => {
                 continue;
@@ -59,18 +59,23 @@ fn standings_key(contest: &sql_entities::contests::Model) -> Result<String> {
         .ok_or_else(|| format!("Failed to convert path to str: {}", path.display()).into())
 }
 
-async fn fetch_standings_with_retry(crawler: &CrawlerClient, contest_id: &str) -> Option<Value> {
+async fn fetch_standings_with_retry(
+    crawler: &CrawlerClient,
+    contest_id: &str,
+) -> std::result::Result<Option<Value>, CrawlerError> {
     const MAX_RETRIES: u32 = 10;
     let mut retry_count = 0;
     let mut retry_delay = 2000;
 
     while retry_count < MAX_RETRIES {
         match crawler.fetch_standings(contest_id).await {
-            Ok(Some(standings)) => return Some(standings),
+            Ok(Some(standings)) => return Ok(Some(standings)),
             Ok(None) => {
                 tracing::warn!("Standings for contest {} not found", contest_id);
-                return None;
+                return Ok(None);
             }
+            // An expired session can't be fixed by retrying: give up right away.
+            Err(CrawlerError::Unauthorized) => return Err(CrawlerError::Unauthorized),
             Err(e) => {
                 retry_count += 1;
                 tracing::warn!(
@@ -91,7 +96,7 @@ async fn fetch_standings_with_retry(crawler: &CrawlerClient, contest_id: &str) -
         contest_id,
         MAX_RETRIES
     );
-    None
+    Ok(None)
 }
 
 async fn setup_db() -> Result<DatabaseConnection> {
